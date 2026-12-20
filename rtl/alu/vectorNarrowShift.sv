@@ -11,30 +11,33 @@ module vectorNarrowShift #(
 );
 
     always_comb begin
+        result_element_integer = '0;
         case (sew)
-
-            // Destination SEW = 8
-            // Source element = 16 bits
-            2'b00: begin
-                if (is_arithmetic)
-                    result_element_integer[7:0] = $signed(vs2_element_integer[15:0]) >>> vs1_element_integer[3:0];
-                else
-                    result_element_integer[7:0] = vs2_element_integer[15:0] >> vs1_element_integer[3:0];
+            2'd0: begin
+                for (int lane = 0; lane < ELEN/16; lane++) begin
+                    logic [15:0] value;
+                    logic [3:0] amount;
+                    value = vs2_element_integer[lane*16 +: 16];
+                    amount = vs1_element_integer[lane*8 +: 4];
+                    if (is_arithmetic)
+                        result_element_integer[lane*8 +: 8] = 8'($signed(value) >>> amount);
+                    else
+                        result_element_integer[lane*8 +: 8] = 8'(value >> amount);
+                end
             end
-
-            // Destination SEW = 16
-            // Source element = 32 bits
-            2'b01: begin
-                if (is_arithmetic)
-                    result_element_integer[15:0] = $signed(vs2_element_integer[31:0]) >>> vs1_element_integer[4:0];
-                else
-                    result_element_integer[15:0] = vs2_element_integer[31:0] >> vs1_element_integer[4:0];
+            2'd1: begin
+                for (int lane = 0; lane < ELEN/32; lane++) begin
+                    logic [31:0] value;
+                    logic [4:0] amount;
+                    value = vs2_element_integer[lane*32 +: 32];
+                    amount = vs1_element_integer[lane*16 +: 5];
+                    if (is_arithmetic)
+                        result_element_integer[lane*16 +: 16] = 16'($signed(value) >>> amount);
+                    else
+                        result_element_integer[lane*16 +: 16] = 16'(value >> amount);
+                end
             end
-
-            default: begin
-                result_element_integer = '0;
-            end
-
+            default: ;
         endcase
     end
 
