@@ -93,7 +93,7 @@ module v_alu
 
 
     function automatic logic [31:0] extend_slot(input logic [31:0] slot,
-                                                  input int src_bytes,
+                                                  input logic [2:0] src_bytes,
                                                   input logic is_signed_ext);
         logic [31:0] result;
         logic        sign_bit;
@@ -118,6 +118,7 @@ module v_alu
     logic [WIDTH-1:0] vs2_ext, vs1_ext;
     logic [31:0]       ext_tmp;
     always_comb begin
+        ext_tmp = '0;
         vs2_ext = vs2;
         vs1_ext = vs1;
         if (is_wide || is_ext) begin
@@ -152,6 +153,7 @@ module v_alu
     logic [PACKED_W-1:0] packed_vs2, packed_vs1;
     logic                inject_val;
     always_comb begin
+        inject_val = '0;
         packed_vs2 = '0;
         packed_vs1 = '0;
         for (int i = 0; i < NB; i++) begin
@@ -165,7 +167,7 @@ module v_alu
                 packed_vs1[9*i+8] = 1'b1;
                 packed_vs2[9*i+8] = 1'b0;
 
-            end else if (((i+1) % elem_bytes) == 0) begin
+            end else if (elem_bytes != 0 && (i+1) % int'(elem_bytes) == 0) begin
                 inject_val = is_sub ? (has_min ? ~vmask[(i+1) >> Sew] : 1'b1)
                                      : (has_min ?  vmask[(i+1) >> Sew] : 1'b0);
                 packed_vs1[9*i+8] = inject_val;
