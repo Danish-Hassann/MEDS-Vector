@@ -92,18 +92,57 @@ module div_unit #(
     assign diff2 = prefix_subtract(partial_value, divisor_x2);
     assign diff3 = prefix_subtract(partial_value, divisor_x3_q);
 
-    // D <= 2D <= 3D, so adjacent borrow flags identify one interval.
-    logic sel0, sel1, sel2, sel3;
-    assign sel0 =  diff1[WIDTH+2];
-    assign sel1 = ~diff1[WIDTH+2] & diff2[WIDTH+2];
-    assign sel2 = ~diff2[WIDTH+2] & diff3[WIDTH+2];
-    assign sel3 = ~diff3[WIDTH+2];
+    // assign diff1 = partial_value - divisor_ext;
+    // assign diff2 = partial_value - divisor_x2;
+    // assign diff3 = partial_value - divisor_x3_q;
 
-    assign quotient_digit = {sel2 | sel3, sel1 | sel3};
-    assign next_remainder = ({(WIDTH+2){sel0}} & partial_value)
-                          | ({(WIDTH+2){sel1}} & diff1[WIDTH+1:0])
-                          | ({(WIDTH+2){sel2}} & diff2[WIDTH+1:0])
-                          | ({(WIDTH+2){sel3}} & diff3[WIDTH+1:0]);
+    // D <= 2D <= 3D, so adjacent borrow flags identify one interval.
+    // logic sel0, sel1, sel2, sel3;
+    // assign sel0 =  diff1[WIDTH+2];
+    // assign sel1 = ~diff1[WIDTH+2] & diff2[WIDTH+2];
+    // assign sel2 = ~diff2[WIDTH+2] & diff3[WIDTH+2];
+    // assign sel3 = ~diff3[WIDTH+2];
+
+    // assign quotient_digit = {sel2 | sel3, sel1 | sel3};
+    // assign next_remainder = ({(WIDTH+2){sel0}} & partial_value)
+    //                       | ({(WIDTH+2){sel1}} & diff1[WIDTH+1:0])
+    //                       | ({(WIDTH+2){sel2}} & diff2[WIDTH+1:0])
+    //                       | ({(WIDTH+2){sel3}} & diff3[WIDTH+1:0]);
+
+    always_comb begin
+        if (partial_value < divisor_ext) begin
+            quotient_digit = 2'd0;
+        end
+        else if (partial_value < divisor_x2) begin
+            quotient_digit = 2'd1;
+        end
+        else if (partial_value < divisor_x3_q) begin
+            quotient_digit = 2'd2;
+        end
+        else begin
+            quotient_digit = 2'd3;
+        end
+    end
+
+    // ------------------------------------------------------------
+    // Calculate the next remainder.
+    //
+    // q = 0 -> T - 0D
+    // q = 1 -> T - D
+    // q = 2 -> T - 2D
+    // q = 3 -> T - 3D
+    // ------------------------------------------------------------
+
+    always_comb begin
+        case (quotient_digit)
+            2'd0: next_remainder = partial_value;
+            2'd1: next_remainder = diff1;
+            2'd2: next_remainder = diff2;
+            2'd3: next_remainder = diff3;
+            default:
+                next_remainder = '0;
+        endcase
+    end
 
     // ------------------------------------------------------------
     // Ready-valid handshake
