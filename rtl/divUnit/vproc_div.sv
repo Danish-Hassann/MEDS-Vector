@@ -1,4 +1,5 @@
-import v_cfg_pkg::*;
+// `include "parameters.sv"
+import parameters::*;
 
 module vproc_div#(
     parameter int unsigned OP_W = 32
@@ -24,8 +25,8 @@ module vproc_div#(
     output logic [OP_W-1:0]     result_o
 
 );
-    localparam int unsigned MAX_ELEMS  = (OP_W+1) / VDIV_SEW8;
-    localparam int unsigned ELEM_CNT_W = $clog2(MAX_ELEMS);
+    localparam int unsigned MAX_ELEMS  = OP_W / 8;
+    localparam int unsigned ELEM_CNT_W = (MAX_ELEMS > 1) ? $clog2(MAX_ELEMS) : 1;
 
     logic [OP_W-1:0]        op_a_q, op_b_q;
     vdiv_sew_e               sew_q;
@@ -86,54 +87,64 @@ module vproc_div#(
     assign is_signed = ((op_q == VDIV_DIV) || (op_q == VDIV_REM)) ? 1 : 0;
     assign is_rem = ((op_q == VDIV_REMU) || (op_q == VDIV_REM)) ? 1 : 0;
 
-    // Sign/zero-extend the sliced sub-element up to the full 32-bit
-    // div_unit operand width.
+    logic [31:0] raw_a_q, raw_b_q;
+    logic        raw_valid_q, divisor_neg_q;
+    logic        is_a_signed, is_b_signed;
+    logic [31:0] elem_a, elem_b;
+    logic [31:0] elem_a_q, elem_b_q;
+    logic        prep_valid_q, div_by_zero_q;
+    logic        quotient_neg_q, remainder_neg_q;
 
-    logic [31:0] elem_a_temp, elem_b_temp;
     always_comb begin
-        elem_a_temp = raw_a;
-        elem_b_temp = raw_b;
-        if (is_signed) begin
-            unique case (sew_q)
-                VDIV_SEW8: begin
-                    elem_a_temp = {{24{raw_a[7]}},  raw_a[7:0]};
-                    elem_b_temp = {{24{raw_b[7]}},  raw_b[7:0]};
-                end
-                VDIV_SEW16: begin
-                    elem_a_temp = {{16{raw_a[15]}}, raw_a[15:0]};
-                    elem_b_temp = {{16{raw_b[15]}}, raw_b[15:0]};
-                end
-                default: ;
+        unique case (sew_q)
+            VDIV_SEW8:  {is_a_signed, is_b_signed} = {raw_a[7],  raw_b[7]};
+            VDIV_SEW16: {is_a_signed, is_b_signed} = {raw_a[15], raw_b[15]};
+            default:    {is_a_signed, is_b_signed} = {raw_a[31], raw_b[31]};
+        endcase
+        if (!is_signed) {is_a_signed, is_b_signed} = 2'b00;
+    end
+
+    // Two's complement flips a bit only if a lower bit is set.
+    // Build the lower-bit ORs in five parallel-prefix levels.
+    function automatic logic [31:0] conditional_negate(input logic [31:0] value,
+                                                      input logic negative);
+        logic [31:0] prefix_or;
+        begin
+            prefix_or = value;
+            for (int step = 1; step < 32; step = step * 2)
+                prefix_or = prefix_or | (prefix_or << step);
+            conditional_negate = value ^ ({32{negative}} & (prefix_or << 1));
+        end
+    endfunction
+
+    // Negate modulo the selected width, then zero-extend the magnitude.
+    // sew_q stays fixed until the entire lane completes.
+    function automatic logic [31:0] magnitude(input logic [31:0] raw,
+                                               input logic negative,
+                                               input logic [1:0] sew);
+        logic [31:0] value;
+        begin
+            value = conditional_negate(raw, negative);
+            case (sew)
+                VDIV_SEW8:  magnitude = {24'b0, value[7:0]};
+                VDIV_SEW16: magnitude = {16'b0, value[15:0]};
+                default:    magnitude = value;
             endcase
         end
-    end
-    logic [31:0] elem_a, elem_b;
-    logic is_a_signed, is_b_signed;
-    assign is_a_signed = (is_signed) ? elem_a_temp[31] : 0;
-    assign is_b_signed = (is_signed) ? elem_b_temp[31] : 0;
-    
-    always_comb begin
-        if(is_signed) begin
-            elem_a = (is_a_signed) ? ~elem_a_temp + 1 : elem_a_temp;
-            elem_b = (is_b_signed) ? ~elem_b_temp + 1 : elem_b_temp;
-        end else begin
-            elem_a = elem_a_temp;
-            elem_b = elem_b_temp;
-        end
-    end
+    endfunction
 
-    // Detect divide-by-zero before starting the scalar divider.
-    // The zero check is identical for signed and unsigned division.
+    assign elem_a = magnitude(raw_a_q, remainder_neg_q, sew_q);
+    assign elem_b = magnitude(raw_b_q, divisor_neg_q, sew_q);
 
     logic div_by_zero;
-    assign div_by_zero = (elem_b == 32'b0);
+    assign div_by_zero = ~|raw_b;
 
     logic        scalar_valid_i, scalar_ready_o;
     logic        scalar_valid_o, scalar_ready_i;
     logic [31:0] scalar_quot, scalar_rem;
 
 
-    assign scalar_valid_i = busy_q && !out_valid_q && !elem_sent_q && !div_by_zero;
+    assign scalar_valid_i = busy_q && !out_valid_q && prep_valid_q && !elem_sent_q && !div_by_zero_q;
     assign scalar_ready_i = 1'b1;
 
     div_unit #(
@@ -145,8 +156,8 @@ module vproc_div#(
         .valid_i    (scalar_valid_i),
         .ready_o    (scalar_ready_o),
 
-        .dividend   (elem_a),
-        .divisor    (elem_b),
+        .dividend   (elem_a_q),
+        .divisor    (elem_b_q),
 
         .valid_o    (scalar_valid_o),
         .ready_i    (scalar_ready_i),
@@ -155,25 +166,14 @@ module vproc_div#(
         .remainder  (scalar_rem)
     );
 
-    logic [31:0] elem_result, elem_result_temp;
+    logic [31:0] elem_result, scalar_result, corrected_result;
+    logic        negate_result;
 
-    always_comb begin
-        if (div_by_zero) begin
-            if (is_rem) elem_result_temp = elem_a;
-            else elem_result_temp = 32'hFFFFFFFF;
-        end else begin
-            elem_result_temp = (is_rem) ? scalar_rem : scalar_quot;
-        end
-    end
-
-    always_comb begin
-        if(is_signed) begin
-            if (!is_rem && !div_by_zero) elem_result = (is_a_signed^is_b_signed)? (~elem_result_temp+1) : elem_result_temp;
-            else if(!is_rem && div_by_zero) elem_result = elem_result_temp;
-            else elem_result = (is_a_signed)? (~elem_result_temp+1) : elem_result_temp;
-        end
-        else elem_result = elem_result_temp;
-    end
+    // op_q holds the operation through writeback, so is_rem stays stable.
+    assign scalar_result = is_rem ? scalar_rem : scalar_quot;
+    assign negate_result = is_rem ? remainder_neg_q : quotient_neg_q;
+    assign corrected_result = conditional_negate(scalar_result, negate_result);
+    assign elem_result = div_by_zero_q ? (is_rem ? raw_a_q : 32'hFFFFFFFF) : corrected_result;
 
     always_ff @(posedge clk_i) begin
         if (!rst_ni) begin
@@ -181,6 +181,16 @@ module vproc_div#(
             out_valid_q <= 1'b0;
             elem_idx_q  <= '0;
             elem_sent_q <= 1'b0;
+            raw_valid_q     <= 1'b0;
+            raw_a_q         <= '0;
+            raw_b_q         <= '0;
+            divisor_neg_q   <= 1'b0;
+            prep_valid_q    <= 1'b0;
+            elem_a_q        <= '0;
+            elem_b_q        <= '0;
+            div_by_zero_q   <= 1'b0;
+            quotient_neg_q  <= 1'b0;
+            remainder_neg_q <= 1'b0;
             op_a_q      <= '0;
             op_b_q      <= '0;
             sew_q       <= VDIV_SEW32;
@@ -200,6 +210,21 @@ module vproc_div#(
             end
         end else if (!out_valid_q) begin
 
+            // Hold the selected element and its metadata until writeback.
+            if (!raw_valid_q) begin
+                raw_a_q         <= raw_a;
+                raw_b_q         <= raw_b;
+                raw_valid_q     <= 1'b1;
+                div_by_zero_q   <= div_by_zero;
+                divisor_neg_q   <= is_b_signed;
+                quotient_neg_q  <= is_a_signed ^ is_b_signed;
+                remainder_neg_q <= is_a_signed;
+            end else if (!prep_valid_q && !div_by_zero_q) begin
+                elem_a_q        <= elem_a;
+                elem_b_q        <= elem_b;
+                prep_valid_q    <= 1'b1;
+            end
+
             // Note when the scalar divider has accepted the current sub-element.
             // Divide-by-zero is completed locally instead.
 
@@ -210,7 +235,10 @@ module vproc_div#(
             // Capture either a finished scalar-divider result or a
             // locally generated divide-by-zero result.
 
-            if ((scalar_valid_o && scalar_ready_i) || div_by_zero) begin
+            if ((raw_valid_q && div_by_zero_q) ||
+                (prep_valid_q && elem_sent_q && scalar_valid_o && scalar_ready_i)) begin
+                raw_valid_q  <= 1'b0;
+                prep_valid_q <= 1'b0;
                 unique case (sew_q)
                     VDIV_SEW32:
                         result_q <= elem_result;

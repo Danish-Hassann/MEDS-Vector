@@ -51,7 +51,8 @@ module div_unit #(
     logic [WIDTH+1:0] partial_value;
     logic [WIDTH+1:0] divisor_ext;
     logic [WIDTH+1:0] divisor_x2;
-    logic [WIDTH+1:0] divisor_x3;
+    logic [WIDTH+1:0] divisor_x3_q;
+    logic [WIDTH+2:0] diff1, diff2, diff3;
     logic [1:0] next_bits;
     logic [1:0] quotient_digit;
     logic [WIDTH+1:0] next_remainder;
@@ -62,62 +63,47 @@ module div_unit #(
     // T = 4R + x
     // ------------------------------------------------------------
 
-    assign partial_value = {remainder_q[WIDTH-1:0], 2'b00}
-                         + {{WIDTH{1'b0}}, next_bits};
+    assign partial_value = {remainder_q[WIDTH-1:0], next_bits};
 
-    // ------------------------------------------------------------
-    // Generate D, 2D and 3D.
-    //   2D = D << 1
-    //   3D = D + 2D
-    // ------------------------------------------------------------
-
+    // 3D is captured with D at request acceptance.
     assign divisor_ext = {{2{1'b0}}, divisor_q};
-    assign divisor_x2  = {divisor_ext[WIDTH:0], 1'b0};
-    assign divisor_x3  = divisor_ext + divisor_x2;
+    assign divisor_x2  = {1'b0, divisor_q, 1'b0};
 
-    // ------------------------------------------------------------
-    // Radix-4 quotient-digit selection
-    //
-    // q = 0 : T < D
-    // q = 1 : D <= T < 2D
-    // q = 2 : 2D <= T < 3D
-    // q = 3 : 3D <= T
-    // ------------------------------------------------------------
+    // Parallel-prefix subtraction. Equal operand bits propagate a borrow.
+    // Each level doubles the span covered by the borrow and mismatch masks.
+    function automatic logic [WIDTH+2:0] prefix_subtract(
+        input logic [WIDTH+1:0] lhs, rhs
+    );
+        logic [WIDTH+1:0] borrow, mismatch, bit_xor;
+        begin
+            bit_xor = lhs ^ rhs;
+            mismatch = bit_xor;
+            borrow = ~lhs & rhs;
+            for (int step = 1; step < WIDTH+2; step = step * 2) begin
+                borrow = borrow | (~mismatch & (borrow << step));
+                mismatch = mismatch | (mismatch << step);
+            end
+            // Bit i uses the borrow out of bit i-1. Bit zero has no borrow in.
+            prefix_subtract = {borrow[WIDTH+1], bit_xor ^ (borrow << 1)};
+        end
+    endfunction
 
-    always_comb begin
-        if (partial_value < divisor_ext) begin
-            quotient_digit = 2'd0;
-        end
-        else if (partial_value < divisor_x2) begin
-            quotient_digit = 2'd1;
-        end
-        else if (partial_value < divisor_x3) begin
-            quotient_digit = 2'd2;
-        end
-        else begin
-            quotient_digit = 2'd3;
-        end
-    end
+    assign diff1 = prefix_subtract(partial_value, divisor_ext);
+    assign diff2 = prefix_subtract(partial_value, divisor_x2);
+    assign diff3 = prefix_subtract(partial_value, divisor_x3_q);
 
-    // ------------------------------------------------------------
-    // Calculate the next remainder.
-    //
-    // q = 0 -> T - 0D
-    // q = 1 -> T - D
-    // q = 2 -> T - 2D
-    // q = 3 -> T - 3D
-    // ------------------------------------------------------------
+    // D <= 2D <= 3D, so adjacent borrow flags identify one interval.
+    logic sel0, sel1, sel2, sel3;
+    assign sel0 =  diff1[WIDTH+2];
+    assign sel1 = ~diff1[WIDTH+2] & diff2[WIDTH+2];
+    assign sel2 = ~diff2[WIDTH+2] & diff3[WIDTH+2];
+    assign sel3 = ~diff3[WIDTH+2];
 
-    always_comb begin
-        case (quotient_digit)
-            2'd0: next_remainder = partial_value;
-            2'd1: next_remainder = partial_value - divisor_ext;
-            2'd2: next_remainder = partial_value - divisor_x2;
-            2'd3: next_remainder = partial_value - divisor_x3;
-            default:
-                next_remainder = '0;
-        endcase
-    end
+    assign quotient_digit = {sel2 | sel3, sel1 | sel3};
+    assign next_remainder = ({(WIDTH+2){sel0}} & partial_value)
+                          | ({(WIDTH+2){sel1}} & diff1[WIDTH+1:0])
+                          | ({(WIDTH+2){sel2}} & diff2[WIDTH+1:0])
+                          | ({(WIDTH+2){sel3}} & diff3[WIDTH+1:0]);
 
     // ------------------------------------------------------------
     // Ready-valid handshake
@@ -147,6 +133,7 @@ module div_unit #(
         if (!rst_n) begin
             dividend_q <= '0;
             divisor_q  <= '0;
+            divisor_x3_q <= '0;
             remainder_q <= '0;
             quotient_q  <= '0;
             count_q <= '0;
@@ -180,6 +167,7 @@ module div_unit #(
                 // Load operands.
                 dividend_q <= dividend;
                 divisor_q  <= divisor;
+                divisor_x3_q <= {2'b00, divisor} + {1'b0, divisor, 1'b0};
 
                 // Initial partial remainder = 0.
                 remainder_q <= '0;
